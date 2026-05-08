@@ -4,6 +4,8 @@ import streamlit as st
 import plotly.express as px
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+from sklearn.cluster import KMeans
+from sklearn.preprocessing import StandardScaler
 import textwrap
 
 # =========================
@@ -217,6 +219,42 @@ GLOBAL_STYLE_HTML = textwrap.dedent(
         font-weight: 600;
         letter-spacing: 0.01em;
         white-space: nowrap;
+      }
+
+      .insight-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 0.75rem;
+        margin: 0.25rem 0 0.75rem 0;
+      }
+
+      .insight-card {
+        border: 1px solid #dfe6ef;
+        border-radius: 8px;
+        background: #ffffff;
+        padding: 0.85rem 1rem;
+        box-shadow: 0 2px 8px rgba(15, 23, 42, 0.05);
+      }
+
+      .insight-card strong {
+        display: block;
+        color: #1a252f;
+        font-size: 0.8rem;
+        letter-spacing: 0.04em;
+        margin-bottom: 0.35rem;
+        text-transform: uppercase;
+      }
+
+      .insight-card span {
+        color: #2c3e50;
+        font-size: 0.95rem;
+        line-height: 1.45;
+      }
+
+      @media (max-width: 900px) {
+        .insight-grid {
+          grid-template-columns: 1fr;
+        }
       }
       
       /* ===== CHART CONTAINERS ===== */
@@ -445,6 +483,7 @@ with st.sidebar:
 
     rain_range = None
     temp_range = None
+    risk_range = None
     with st.expander("⚙️ Advanced Filters", expanded=False):
         if "Total_Rainfall_mm" in df.columns:
             rmin = float(df["Total_Rainfall_mm"].min(skipna=True))
@@ -454,6 +493,11 @@ with st.sidebar:
             tmin = float(df["Avg_Max_Temp_C"].min(skipna=True))
             tmax = float(df["Avg_Max_Temp_C"].max(skipna=True))
             temp_range = st.slider("Max Temp range (°C)", tmin, tmax, (tmin, tmax), step=0.5)
+        if "risk_index" in df.columns:
+            q = pd.to_numeric(df["risk_index"], errors="coerce")
+            qmin = float(q.min(skipna=True))
+            qmax = float(q.max(skipna=True))
+            risk_range = st.slider("Risk index range", qmin, qmax, (qmin, qmax), step=0.1)
 
     st.markdown("---")
     st.caption("Data: Nepal Weather Stations\nPowered by Streamlit & Plotly")
@@ -476,6 +520,8 @@ def apply_filters(data: pd.DataFrame) -> pd.DataFrame:
         d = d[pd.to_numeric(d["Total_Rainfall_mm"], errors="coerce").between(*rain_range)]
     if temp_range and "Avg_Max_Temp_C" in d.columns:
         d = d[pd.to_numeric(d["Avg_Max_Temp_C"], errors="coerce").between(*temp_range)]
+    if risk_range and "risk_index" in d.columns:
+        d = d[pd.to_numeric(d["risk_index"], errors="coerce").between(*risk_range)]
     return d.copy()
 
 d = apply_filters(df)
@@ -532,6 +578,146 @@ def make_previous_year_deltas(data: pd.DataFrame, current_kpis: dict) -> dict:
 
 def fmt(val, dec=1, suffix=""):
     return f"{val:.{dec}f}{suffix}" if not (isinstance(val, float) and np.isnan(val)) else "—"
+
+
+def numeric_col(data: pd.DataFrame, col: str) -> pd.Series:
+    if col not in data.columns:
+        return pd.Series(dtype=float)
+    return pd.to_numeric(data[col], errors="coerce")
+
+
+def risk_tier(value) -> str:
+    if pd.isna(value):
+        return "Unknown"
+    if value >= 1.25:
+        return "Critical"
+    if value >= 0.5:
+        return "Elevated"
+    if value <= -0.5:
+        return "Below Normal"
+    return "Normal"
+
+
+def make_insights(data: pd.DataFrame) -> list[tuple[str, str]]:
+    if data.empty:
+        return [("Filtered View", "No records match the current filters.")]
+
+    risk = numeric_col(data, "risk_index")
+    rain = numeric_col(data, "Total_Rainfall_mm")
+    temp = numeric_col(data, "Avg_Max_Temp_C")
+
+    insights = []
+    if risk.notna().any():
+        high = data.loc[risk.idxmax()]
+        insights.append((
+            "Highest Risk Station",
+            f"{high['Station']} is leading the filtered view with risk index {risk.max():.2f}.",
+        ))
+        critical_share = (risk >= 1.25).mean() * 100
+        insights.append((
+            "Critical Exposure",
+            f"{critical_share:.1f}% of matching station-month records are in the critical risk tier.",
+        ))
+
+    if rain.notna().any() and temp.notna().any():
+        wettest_month = (
+            data.assign(_rain=rain)
+            .dropna(subset=["_rain"])
+            .groupby("Month", observed=False)["_rain"]
+            .mean()
+            .sort_values(ascending=False)
+            .head(1)
+        )
+        hottest_month = (
+            data.assign(_temp=temp)
+            .dropna(subset=["_temp"])
+            .groupby("Month", observed=False)["_temp"]
+            .mean()
+            .sort_values(ascending=False)
+            .head(1)
+        )
+        if len(wettest_month) and len(hottest_month):
+            insights.append((
+                "Season Signal",
+                f"{wettest_month.index[0]} is wettest on average, while {hottest_month.index[0]} is hottest.",
+            ))
+
+    return insights[:3]
+
+
+def make_rank_table(data: pd.DataFrame, col: str) -> pd.DataFrame:
+    if data.empty:
+        return pd.DataFrame()
+    col = col if col in data.columns else "risk_index"
+    out = (
+        data.assign(
+            risk_tier=lambda x: numeric_col(x, "risk_index").apply(risk_tier),
+            metric_value=lambda x: numeric_col(x, col),
+        )
+        .sort_values("metric_value", ascending=False)
+        .loc[:, [c for c in [
+            "Station", "Month", "Year", "elev_band", "metric_value", "risk_tier",
+            "Total_Rainfall_mm", "rain_anom_pct", "Avg_Max_Temp_C", "Days_Temp_Above_30C"
+        ] if c in data.columns or c in ["metric_value", "risk_tier"]]]
+        .head(25)
+    )
+    return out.rename(columns={"metric_value": col})
+
+
+def make_monthly_risk_heatmap(data: pd.DataFrame, height=H_CHART):
+    if data.empty or "risk_index" not in data.columns:
+        return go.Figure().update_layout(title="Monthly Risk Heatmap (no data)", height=height)
+    heat = (
+        data.dropna(subset=["Year", "Month"])
+        .assign(risk_index=numeric_col(data, "risk_index"))
+        .pivot_table(index="Year", columns="Month", values="risk_index", aggfunc="mean", observed=False)
+        .reindex(columns=MONTH_ORDER)
+    )
+    fig = px.imshow(
+        heat,
+        aspect="auto",
+        color_continuous_scale="RdYlBu_r",
+        title="Monthly Risk Heatmap",
+        labels={"color": "Avg Risk", "x": "Month", "y": "Year"},
+    )
+    fig.update_layout(margin=dict(l=10, r=10, t=45, b=10), height=height)
+    return fig
+
+
+def make_cluster_scatter(data: pd.DataFrame, height=H_CHART):
+    features = ["Total_Rainfall_mm", "Avg_Max_Temp_C", "Days_Temp_Above_30C", "risk_index"]
+    station = make_station_agg(data)
+    cols = [c for c in features if c in station.columns]
+    clean = station.dropna(subset=cols).copy()
+    if len(clean) < 4 or len(cols) < 3:
+        return go.Figure().update_layout(title="Station Climate Clusters (insufficient data)", height=height)
+
+    x = StandardScaler().fit_transform(clean[cols])
+    n_clusters = min(4, len(clean))
+    clean["cluster"] = KMeans(n_clusters=n_clusters, n_init=10, random_state=42).fit_predict(x).astype(str)
+    if "risk_index" in clean.columns:
+        risk = pd.to_numeric(clean["risk_index"], errors="coerce").fillna(0)
+        clean["_risk_size"] = np.clip(risk - risk.min() + 0.1, 0.1, None)
+    fig = px.scatter(
+        clean,
+        x="Avg_Max_Temp_C",
+        y="Total_Rainfall_mm",
+        color="cluster",
+        size="_risk_size" if "_risk_size" in clean.columns else None,
+        hover_name="Station",
+        hover_data=[c for c in ["elev_band", "Days_Temp_Above_30C", "DTR_C"] if c in clean.columns],
+        title="Station Climate Clusters",
+        labels={"cluster": "Cluster", "Avg_Max_Temp_C": "Avg Max Temp (°C)", "Total_Rainfall_mm": "Rainfall (mm)"},
+        template="plotly_white",
+        color_discrete_sequence=px.colors.qualitative.Bold,
+    )
+    fig.update_layout(margin=dict(l=10, r=10, t=45, b=10), height=height,
+                      legend=dict(orientation="h", y=-0.15))
+    return fig
+
+
+def filtered_csv(data: pd.DataFrame) -> bytes:
+    return data.to_csv(index=False).encode("utf-8")
 
 
 # =========================
@@ -840,6 +1026,37 @@ c4.metric("🌡️ Avg Max Temp",   fmt(k["avg_temp"]) + " °C", delta=prev_delt
 c5.metric("🔥 Avg Hot Days",   fmt(k["avg_hot_days"]), delta=prev_delta.get("avg_hot_days"))
 c6.metric("⚠️ Avg Risk Index",  fmt(k["avg_risk"], 2), delta=prev_delta.get("avg_risk"))
 
+if d.empty:
+    st.warning("No records match the current filters. Adjust the sidebar filters to restore the dashboard.")
+    st.stop()
+
+insights = make_insights(d)
+insight_html = "".join(
+    f"<div class='insight-card'><strong>{title}</strong><span>{body}</span></div>"
+    for title, body in insights
+)
+st.markdown(f"<div class='insight-grid'>{insight_html}</div>", unsafe_allow_html=True)
+
+tool_col1, tool_col2, tool_col3 = st.columns([1.1, 1.1, 1.4])
+with tool_col1:
+    st.download_button(
+        "⬇️ Download filtered CSV",
+        data=filtered_csv(d),
+        file_name="nepal_weather_filtered.csv",
+        mime="text/csv",
+        use_container_width=True,
+    )
+with tool_col2:
+    st.download_button(
+        "⬇️ Download top-risk CSV",
+        data=filtered_csv(make_rank_table(d, "risk_index")),
+        file_name="nepal_weather_top_risk.csv",
+        mime="text/csv",
+        use_container_width=True,
+    )
+with tool_col3:
+    st.caption(f"Current scope: {k['records']:,} records across {k['stations']:,} stations.")
+
 st.markdown("---")
 
 # ═══════════════════════════════════════════════════
@@ -883,6 +1100,22 @@ st.markdown("---")
 # ═══════════════════════════════════════════════════
 st.markdown('<div class="section-header"><h4>Multivariate &amp; Correlation Analysis</div>', unsafe_allow_html=True)
 st.plotly_chart(make_corr_heatmap(d, height=H_HEATMAP), use_container_width=True, key="corr_heatmap")
+
+st.markdown("---")
+
+# ═══════════════════════════════════════════════════
+# SECTION 5 — ADVANCED ANALYTICS
+# ═══════════════════════════════════════════════════
+st.markdown('<div class="section-header"><h4>Advanced Risk Intelligence</div>', unsafe_allow_html=True)
+adv1, adv2 = st.columns(2)
+with adv1:
+    st.plotly_chart(make_monthly_risk_heatmap(d, height=H_CHART), use_container_width=True, key="monthly_risk_heatmap")
+with adv2:
+    st.plotly_chart(make_cluster_scatter(d, height=H_CHART), use_container_width=True, key="cluster_scatter")
+
+rank_table = make_rank_table(d, metric_col)
+if not rank_table.empty:
+    st.dataframe(rank_table, use_container_width=True, hide_index=True)
 
 st.markdown("---")
 

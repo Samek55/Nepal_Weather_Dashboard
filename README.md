@@ -3,6 +3,18 @@
 A Streamlit dashboard for exploring Nepal weather station data, including rainfall,
 temperature, elevation bands, risk indicators, station rankings, and geospatial views.
 
+## Highlights
+
+- Interactive sidebar filters for year, month, elevation band, station, rainfall,
+  temperature, and risk range.
+- Executive insight cards that summarize the highest-risk station, critical exposure,
+  and seasonal signals for the current filtered view.
+- KPI cards with previous-year deltas when comparison data is available.
+- Plotly geospatial station map with density layer and click-to-select station drilldown.
+- Advanced analytics including monthly risk heatmap, climate clustering, correlation
+  analysis, ranking tables, and station-level time series.
+- CSV export for both the filtered dataset and the current top-risk records.
+
 ## Project Files
 
 - `app.py` - Streamlit dashboard.
